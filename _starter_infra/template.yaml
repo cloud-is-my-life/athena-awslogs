@@ -1,0 +1,242 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Athena 로그 분석 실습용 스타터 인프라
+  생성 리소스: VPC, 퍼블릭 서브넷 2개, EC2(Apache), ALB
+  S3 버킷 생성 / ALB 로그 설정 / VPC Flow Logs 설정은 콘솔에서 직접 진행
+
+# ================================================================
+# 네트워킹
+# ================================================================
+Resources:
+
+# ================================================================
+# VPC + 네트워킹
+# ================================================================
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: athena-lab-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: athena-lab-igw
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: athena-lab-public-1a
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: athena-lab-public-1b
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: athena-lab-public-rt
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  Subnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  Subnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+# ================================================================
+# 보안 그룹
+# ================================================================
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB - HTTP inbound from anywhere
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: athena-lab-alb-sg
+
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EC2 - HTTP inbound from ALB only
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: athena-lab-ec2-sg
+
+# ================================================================
+# EC2 인스턴스 — ALB 타겟 (Apache)
+# SSM Session Manager로 접속 가능 (키페어 불필요)
+# ================================================================
+  EC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: athena-lab-ec2-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref EC2Role
+
+  EC2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      # 최신 Amazon Linux 2023 AMI (리전 자동 선택)
+      ImageId: !Sub '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      InstanceType: t3.micro
+      SubnetId: !Ref PublicSubnet1
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          dnf install -y httpd
+          systemctl enable --now httpd
+
+          # 200 응답 — 기본 페이지
+          echo "<h1>Athena Lab</h1><p>hostname: $(hostname -f)</p>" \
+            > /var/www/html/index.html
+
+          # 404 응답 유도용 — 존재하지 않는 경로 /missing 는 자동 404
+          # 500 응답 유도용 — /error 경로에 CGI 스크립트 배치
+          dnf install -y mod_cgi
+          mkdir -p /var/www/cgi-bin
+          cat > /var/www/cgi-bin/error.sh << 'SCRIPT'
+          #!/bin/bash
+          echo "Status: 500 Internal Server Error"
+          echo "Content-Type: text/plain"
+          echo ""
+          echo "Forced 500 error"
+          SCRIPT
+          chmod +x /var/www/cgi-bin/error.sh
+
+          # /api/* 경로는 200 반환 (URL 분석 쿼리 테스트용)
+          mkdir -p /var/www/html/api
+          echo '{"status":"ok"}' > /var/www/html/api/health
+          echo '{"users":[]}' > /var/www/html/api/users
+
+          systemctl restart httpd
+      Tags:
+        - Key: Name
+          Value: athena-lab-ec2
+
+# ================================================================
+# ALB
+# ================================================================
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: athena-lab-tg
+      VpcId: !Ref VPC
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Targets:
+        - Id: !Ref EC2Instance
+          Port: 80
+
+  ALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: athena-lab-alb
+      Type: application
+      Scheme: internet-facing
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ALB
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+
+# ================================================================
+# Outputs — Athena DDL 수정에 필요한 값들
+# ================================================================
+Outputs:
+  ALBDNSName:
+    Description: ALB 주소 (트래픽 생성용)
+    Value: !GetAtt ALB.DNSName
+
+  AccountId:
+    Description: AWS 계정 ID (DDL 수정 시 사용)
+    Value: !Ref AWS::AccountId
+
+  Region:
+    Description: 배포 리전 (DDL 수정 시 사용)
+    Value: !Ref AWS::Region
